@@ -9,6 +9,14 @@ from typing import ClassVar, Literal
 from flyte._logging import logger
 from flyte.config import set_if_exists
 
+# Set to `federated` in a task whose organization's store is federated (see flyte.storage._federated,
+# imported only then: it is not on the startup path).
+_FEDERATED_STORE_ENV = "FLYTE_STORAGE_CREDENTIALS"
+
+
+def _is_federated_store() -> bool:
+    return os.getenv(_FEDERATED_STORE_ENV, "").strip().lower() == "federated"
+
 
 @dataclass(init=True, repr=True, eq=True, frozen=True)
 class Storage(object):
@@ -87,12 +95,20 @@ class S3(Storage):
     1. If explicit static credentials are provided via Flyte S3 inputs/environment
     (`access_key_id`/`secret_access_key`), those are used.
 
-    2. If static credentials are not provided, and both `AWS_PROFILE` and
-    `AWS_CONFIG_FILE` are available, Flyte configures a boto3-backed obstore
-    credential provider so profile-based auth can be used. This requires that the `boto3` library
-    is installed.
+    2. If static credentials are not provided and the task's organization store is federated
+    (`FLYTE_STORAGE_CREDENTIALS=federated`, set on a shared queue), credentials for the task's own run
+    come from the control plane (`GetStorageCredentials`) and are refreshed before they expire.
 
-    3. If neither of the above applies, obstore uses the default AWS credential chain
+    3. If neither applies, and both `AWS_PROFILE` and `AWS_CONFIG_FILE` are
+    available, Flyte configures a boto3-backed obstore credential provider so
+    profile-based auth can be used. This requires that the `boto3` library is installed.
+
+    4. If a container credential endpoint is available (for example on EMR
+    Serverless, ECS, or EKS Pod Identity), Flyte configures the same refreshable
+    boto3-backed provider so `AWS_CONTAINER_CREDENTIALS_FULL_URI` and
+    `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` are honored.
+
+    5. If none of the above applies, obstore uses the default AWS credential chain
     (for remote runs this commonly resolves via workload identity / IAM attached to
     the service account and then IMDS fallbacks where applicable).
     """
@@ -165,6 +181,15 @@ class S3(Storage):
         )
         return Boto3CredentialProvider(session=boto3_session)
 
+    def _build_s3_credential_provider_from_default_chain(
+        self,
+        region: str | None,
+    ) -> typing.Any:
+        import boto3.session
+        from obstore.auth.boto3 import Boto3CredentialProvider
+
+        return Boto3CredentialProvider(session=boto3.session.Session(region_name=region))
+
     def get_fsspec_kwargs(self, anonymous: bool = False, **kwargs) -> typing.Dict[str, typing.Any]:
         kwargs = super().get_fsspec_kwargs(anonymous=anonymous, **kwargs)
 
@@ -187,7 +212,12 @@ class S3(Storage):
             self._CONFIG_KEY_FSSPEC_S3_KEY_ID in config and self._CONFIG_KEY_FSSPEC_S3_SECRET in config
         )
 
-        if not anonymous and not has_static_credentials:
+        if not anonymous and not has_static_credentials and _is_federated_store():
+            from flyte.storage._federated import FederatedS3CredentialProvider, shared_credentials
+
+            kwargs["credential_provider"] = FederatedS3CredentialProvider(shared_credentials())
+            logger.debug("Using the organization's federated store credentials for S3")
+        elif not anonymous and not has_static_credentials:
             aws_profile = os.getenv("AWS_PROFILE", None)
             aws_config_file = os.getenv("AWS_CONFIG_FILE", None)
             if aws_profile is not None and aws_config_file is not None:
@@ -205,6 +235,18 @@ class S3(Storage):
                 except Exception as e:
                     logger.warning(
                         "Unable to initialize S3 profile/config credential provider (%s). "
+                        "Falling back to default AWS credential resolution.",
+                        e,
+                    )
+            elif os.getenv("AWS_CONTAINER_CREDENTIALS_FULL_URI") or os.getenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"):
+                try:
+                    kwargs["credential_provider"] = self._build_s3_credential_provider_from_default_chain(
+                        region=self.region or os.getenv("AWS_REGION", None),
+                    )
+                    logger.debug("Using S3 credentials from the AWS container credential endpoint")
+                except Exception as e:
+                    logger.warning(
+                        "Unable to initialize S3 container credential provider (%s). "
                         "Falling back to default AWS credential resolution.",
                         e,
                     )
@@ -231,7 +273,13 @@ class GCS(Storage):
         return GCS(**kwargs)
 
     def get_fsspec_kwargs(self, anonymous: bool = False, **kwargs) -> typing.Dict[str, typing.Any]:
-        return super().get_fsspec_kwargs(anonymous=anonymous, **kwargs)
+        kwargs = super().get_fsspec_kwargs(anonymous=anonymous, **kwargs)
+        # A federated store: a token for the task's own run, from the control plane.
+        if not anonymous and _is_federated_store() and "credential_provider" not in kwargs:
+            from flyte.storage._federated import FederatedGCSCredentialProvider, shared_credentials
+
+            kwargs["credential_provider"] = FederatedGCSCredentialProvider(shared_credentials())
+        return kwargs
 
 
 @dataclass(init=True, repr=True, eq=True, frozen=True)
